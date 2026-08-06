@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { ChangeEvent, KeyboardEvent, useMemo, useState } from "react";
 
 const SLOTS = ["Left", "CenterLeft", "CenterRight", "Right"] as const;
 type Slot = (typeof SLOTS)[number];
@@ -14,6 +14,12 @@ type DialogueLine = {
   expression: string;
   text: string;
   clear: Slot[];
+};
+
+type PortraitState = {
+  characterId: string;
+  speaker: string;
+  expression: string;
 };
 
 const initialLines: DialogueLine[] = [
@@ -78,6 +84,9 @@ export default function Home() {
   const [showPaste, setShowPaste] = useState(false);
   const [copied, setCopied] = useState(false);
   const [nextId, setNextId] = useState(4);
+  const [importMessage, setImportMessage] = useState("");
+  const [previewMode, setPreviewMode] = useState<"game" | "json">("game");
+  const [previewIndex, setPreviewIndex] = useState(0);
 
   const output = useMemo(() => {
     const cleanLines = lines.map((line) => {
@@ -98,6 +107,42 @@ export default function Home() {
 
   const json = JSON.stringify(output, null, 2);
   const isValid = Boolean(conversationId.trim()) && lines.length > 0 && lines.every((line) => line.text.trim());
+  const safePreviewIndex = Math.min(previewIndex, Math.max(lines.length - 1, 0));
+  const currentPreviewLine = lines[safePreviewIndex];
+
+  const previewState = useMemo(() => {
+    const portraits: Partial<Record<Slot, PortraitState>> = {};
+    const characterSlots = new Map<string, Slot>();
+    const speakerCharacters = new Map<string, string>();
+    let activeCharacterId = "";
+
+    lines.slice(0, safePreviewIndex + 1).forEach((line, index) => {
+      line.clear.forEach((slot) => delete portraits[slot]);
+      if (line.type !== "dialogue") return;
+
+      const speaker = line.speaker.trim();
+      const characterId = line.characterId.trim() || speakerCharacters.get(speaker) || "";
+      if (!characterId) return;
+      if (speaker) speakerCharacters.set(speaker, characterId);
+      if (index === safePreviewIndex) activeCharacterId = characterId;
+
+      const previousSlot = characterSlots.get(characterId);
+      const slot = line.slot || previousSlot;
+      if (!slot) return;
+      if (previousSlot && previousSlot !== slot && portraits[previousSlot]?.characterId === characterId) {
+        delete portraits[previousSlot];
+      }
+      characterSlots.set(characterId, slot);
+      const previousPortrait = portraits[slot]?.characterId === characterId ? portraits[slot] : undefined;
+      portraits[slot] = {
+        characterId,
+        speaker: speaker || previousPortrait?.speaker || characterId,
+        expression: line.expression.trim() || "default",
+      };
+    });
+
+    return { portraits, activeCharacterId };
+  }, [lines, safePreviewIndex]);
 
   function updateLine(id: number, patch: Partial<DialogueLine>) {
     setLines((current) => current.map((line) => (line.id === id ? { ...line, ...patch } : line)));
@@ -184,37 +229,83 @@ export default function Home() {
     URL.revokeObjectURL(url);
   }
 
+  async function importJson(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (!window.confirm("현재 편집 중인 내용을 불러온 파일로 교체할까요?")) return;
+
+    try {
+      const parsed: unknown = JSON.parse(await file.text());
+      if (!parsed || typeof parsed !== "object") throw new Error("JSON 오브젝트가 아닙니다.");
+      const data = parsed as { conversationId?: unknown; lines?: unknown };
+      if (typeof data.conversationId !== "string" || !data.conversationId.trim()) throw new Error("conversationId가 없습니다.");
+      if (!Array.isArray(data.lines) || data.lines.length === 0) throw new Error("lines 배열이 비어 있습니다.");
+
+      const imported = data.lines.map((raw, index): DialogueLine => {
+        if (!raw || typeof raw !== "object") throw new Error(`${index + 1}번째 줄 형식이 올바르지 않습니다.`);
+        const item = raw as Record<string, unknown>;
+        if (typeof item.text !== "string") throw new Error(`${index + 1}번째 줄에 text가 없습니다.`);
+        const validSlot = typeof item.slot === "string" && SLOTS.includes(item.slot as Slot) ? item.slot as Slot : "";
+        const validClear = Array.isArray(item.clear) ? item.clear.filter((slot): slot is Slot => typeof slot === "string" && SLOTS.includes(slot as Slot)) : [];
+        const isDialogue = [item.speaker, item.characterId, item.slot, item.expression].some((value) => typeof value === "string" && value.length > 0);
+        return {
+          id: index + 1,
+          type: isDialogue ? "dialogue" : "narration",
+          speaker: typeof item.speaker === "string" ? item.speaker : "",
+          characterId: typeof item.characterId === "string" ? item.characterId : "",
+          slot: validSlot,
+          expression: typeof item.expression === "string" ? item.expression : "",
+          text: item.text,
+          clear: validClear,
+        };
+      });
+
+      setConversationId(data.conversationId);
+      setLines(imported);
+      setNextId(imported.length + 1);
+      setPreviewIndex(0);
+      setImportMessage(`${file.name} · ${imported.length}줄을 불러왔습니다.`);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "파일을 읽을 수 없습니다.";
+      setImportMessage(`불러오기 실패: ${reason}`);
+    }
+  }
+
+  function movePreview(direction: -1 | 1) {
+    setPreviewIndex((index) => Math.max(0, Math.min(lines.length - 1, index + direction)));
+  }
+
+  function handlePreviewKey(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === "ArrowLeft") movePreview(-1);
+    if (event.key === "ArrowRight" || event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      movePreview(1);
+    }
+  }
+
   return (
     <main>
       <header className="topbar">
-        <a className="brand" href="#top" aria-label="대화 공방 홈">
+        <a className="brand" href="#editor" aria-label="대화 JSON 편집기">
           <span className="brand-mark">D</span>
-          <span>대화 공방 <small>DIALOGUE FOUNDRY</small></span>
+          <span>대화 JSON 편집기</span>
         </a>
-        <nav aria-label="페이지 메뉴">
-          <a href="#editor">에디터</a>
-          <a href="#guide">작성 규칙</a>
-          <span className="save-state"><i /> 브라우저에서 바로 생성</span>
-        </nav>
+        <span className="local-badge">LOCAL</span>
       </header>
-
-      <section className="hero" id="top">
-        <div className="eyebrow"><span>01</span> 대본에서 게임 데이터까지</div>
-        <h1>대화는 자연스럽게.<br /><em>JSON은 정확하게.</em></h1>
-        <p>복잡한 문법은 잊고 장면에 집중하세요. 대사를 쓰는 순간, 게임에서 바로 사용할 수 있는 대화 JSON이 완성됩니다.</p>
-        <div className="hero-meta">
-          <span><b>{lines.length}</b> 현재 대사 줄</span>
-          <span><b>4</b> 초상화 슬롯</span>
-          <span><b>실시간</b> 자동 변환</span>
-        </div>
-      </section>
 
       <section className="workspace" id="editor">
         <div className="editor-panel">
           <div className="section-heading">
-            <div><span className="section-number">01</span><h2>장면 정보</h2></div>
-            <button className="text-button" onClick={() => setShowPaste((value) => !value)}>＋ 대본 빠르게 붙여넣기</button>
+            <div><h2>장면</h2></div>
+            <div className="heading-actions">
+              <input className="visually-hidden" id="dialogue-file" type="file" accept="application/json,.json" onChange={importJson} />
+              <label className="text-button import-button" htmlFor="dialogue-file">↑ JSON 불러오기</label>
+              <button className="text-button" onClick={() => setShowPaste((value) => !value)}>＋ 대본 붙여넣기</button>
+            </div>
           </div>
+
+          {importMessage && <div className={`import-message ${importMessage.startsWith("불러오기 실패") ? "error" : ""}`} role="status"><span>{importMessage.startsWith("불러오기 실패") ? "!" : "✓"}</span>{importMessage}<button onClick={() => setImportMessage("")} aria-label="알림 닫기">×</button></div>}
 
           {showPaste && (
             <div className="paste-box">
@@ -235,8 +326,7 @@ export default function Home() {
           {!conversationId.trim() && <p className="field-error">장면 ID를 입력해 주세요.</p>}
 
           <div className="section-heading lines-heading">
-            <div><span className="section-number">02</span><h2>대화 흐름</h2><span className="count-badge">{lines.length}줄</span></div>
-            <p>입력 내용은 오른쪽에서 바로 확인할 수 있어요.</p>
+            <div><h2>대화 흐름</h2><span className="count-badge">{lines.length}줄</span></div>
           </div>
 
           <div className="line-list">
@@ -257,21 +347,23 @@ export default function Home() {
                     </div>
                   </div>
 
-                  {line.type === "dialogue" && (
-                    <div className="character-grid">
-                      <label>화자 이름<input value={line.speaker} onChange={(event) => updateLine(line.id, { speaker: event.target.value })} placeholder="예: 해미" /></label>
-                      <label>CHARACTER ID<input value={line.characterId} onChange={(event) => updateLine(line.id, { characterId: event.target.value })} placeholder="예: haemi" /></label>
-                      <label>초상화 위치<select value={line.slot} onChange={(event) => updateLine(line.id, { slot: event.target.value as "" | Slot })}><option value="">이전 위치 유지</option>{SLOTS.map((slot) => <option key={slot}>{slot}</option>)}</select></label>
-                      <label>표정 키<input value={line.expression} onChange={(event) => updateLine(line.id, { expression: event.target.value })} placeholder="default (선택)" /></label>
-                    </div>
-                  )}
-
-                  <label className="dialogue-label">{line.type === "dialogue" ? "대사" : "서술문"}<textarea value={line.text} onChange={(event) => updateLine(line.id, { text: event.target.value })} placeholder={line.type === "dialogue" ? "캐릭터가 말할 내용을 입력하세요." : "장면을 설명하는 문장을 입력하세요."} /></label>
+                  <div className="line-main">
+                    {line.type === "dialogue" && <input className="speaker-input" aria-label="화자 이름" value={line.speaker} onChange={(event) => updateLine(line.id, { speaker: event.target.value })} placeholder="화자" />}
+                    <textarea aria-label={line.type === "dialogue" ? "대사" : "서술문"} value={line.text} onChange={(event) => updateLine(line.id, { text: event.target.value })} placeholder={line.type === "dialogue" ? "대사를 입력하세요." : "서술문을 입력하세요."} />
+                  </div>
                   {!line.text.trim() && <p className="field-error">대사 또는 서술문은 비워둘 수 없어요.</p>}
 
-                  <details className="clear-control">
-                    <summary>장면에서 초상화 지우기 <small>선택</small></summary>
-                    <div>{SLOTS.map((slot) => <button key={slot} className={line.clear.includes(slot) ? "selected" : ""} onClick={() => toggleClear(line.id, slot)}>{slot}</button>)}</div>
+                  <details className="line-options">
+                    <summary>
+                      상세 설정
+                      <span>{[line.characterId, line.slot, line.expression, line.clear.length ? `clear ${line.clear.length}` : ""].filter(Boolean).join(" · ") || "없음"}</span>
+                    </summary>
+                    {line.type === "dialogue" && <div className="character-grid compact-grid">
+                      <label>CHARACTER ID<input value={line.characterId} onChange={(event) => updateLine(line.id, { characterId: event.target.value })} placeholder="haemi" /></label>
+                      <label>초상화 위치<select value={line.slot} onChange={(event) => updateLine(line.id, { slot: event.target.value as "" | Slot })}><option value="">이전 위치 유지</option>{SLOTS.map((slot) => <option key={slot}>{slot}</option>)}</select></label>
+                      <label>표정<input value={line.expression} onChange={(event) => updateLine(line.id, { expression: event.target.value })} placeholder="default" /></label>
+                    </div>}
+                    <div className="clear-inline"><b>초상화 지우기</b>{SLOTS.map((slot) => <button key={slot} className={line.clear.includes(slot) ? "selected" : ""} onClick={() => toggleClear(line.id, slot)}>{slot}</button>)}</div>
                   </details>
                 </div>
               </article>
@@ -286,29 +378,54 @@ export default function Home() {
 
         <aside className="preview-panel">
           <div className="preview-heading">
-            <div><span className="section-number">03</span><h2>JSON 미리보기</h2></div>
+            <div><h2>미리보기</h2></div>
             <span className={`validity ${isValid ? "valid" : ""}`}><i /> {isValid ? "검증 완료" : "입력 확인"}</span>
           </div>
-          <div className="code-window">
-            <div className="code-top"><span>{slugify(conversationId, "conversation")}.json</span><button onClick={copyJson}>{copied ? "복사됨 ✓" : "복사"}</button></div>
-            <pre><code>{json}</code></pre>
+          <div className="preview-tabs" role="tablist" aria-label="미리보기 형식">
+            <button role="tab" aria-selected={previewMode === "game"} className={previewMode === "game" ? "active" : ""} onClick={() => setPreviewMode("game")}>대화창</button>
+            <button role="tab" aria-selected={previewMode === "json"} className={previewMode === "json" ? "active" : ""} onClick={() => setPreviewMode("json")}>JSON</button>
           </div>
-          <button className="download" disabled={!isValid} onClick={downloadJson}><span>↓</span><div><b>JSON 파일 다운로드</b><small>UTF-8 · 게임에 바로 사용 가능</small></div></button>
-          <p className="privacy-note">입력한 내용은 서버에 저장되지 않고 이 브라우저에서만 처리됩니다.</p>
 
-          <div className="guide-card" id="guide">
-            <div className="guide-title"><span>✓</span><div><b>가이드 규칙 반영</b><small>DialogueController 기준</small></div></div>
-            <ul>
-              <li><span>text</span> 모든 줄에 필수</li>
-              <li><span>slot</span> Left · CenterLeft · CenterRight · Right</li>
-              <li><span>expression</span> 생략 시 default</li>
-              <li><span>clear</span> 퇴장할 때만 선택</li>
-            </ul>
-          </div>
+          {previewMode === "game" ? (
+            <div className="game-preview-wrap">
+              <div className="game-preview" tabIndex={0} onKeyDown={handlePreviewKey} aria-label="대화창 미리보기. 좌우 방향키로 대사를 이동할 수 있습니다.">
+                <div className="scene-lights"><i /><i /><i /></div>
+                <div className="scene-grid" />
+                <div className="scene-label">LIVE PREVIEW <span>{conversationId || "UNTITLED"}</span></div>
+                <div className="portraits">
+                  {SLOTS.map((slot) => {
+                    const portrait = previewState.portraits[slot];
+                    const active = Boolean(portrait && previewState.activeCharacterId === portrait.characterId);
+                    return <div className={`portrait-slot slot-${slot.toLowerCase()} ${portrait ? "occupied" : ""} ${active ? "speaking" : ""}`} key={slot}>
+                      {portrait && <div className="portrait-card" style={{ "--portrait-hue": `${Array.from(portrait.characterId).reduce((sum, char) => sum + char.charCodeAt(0), 0) % 360}` } as React.CSSProperties}>
+                        <div className="portrait-head"><span>{portrait.speaker.slice(0, 1)}</span></div>
+                        <div className="portrait-body" />
+                        <small>{portrait.expression}</small>
+                      </div>}
+                    </div>;
+                  })}
+                </div>
+                <div className={`dialogue-window ${currentPreviewLine?.type === "narration" ? "narration-window" : ""}`}>
+                  {currentPreviewLine?.type === "dialogue" && currentPreviewLine.speaker.trim() && <div className="speaker-plate">{currentPreviewLine.speaker}</div>}
+                  <p>{currentPreviewLine?.text || "대사가 없습니다."}</p>
+                  <span className="advance-mark">▼</span>
+                </div>
+              </div>
+              <div className="playback-controls">
+                <button onClick={() => movePreview(-1)} disabled={safePreviewIndex === 0} aria-label="이전 대사">←</button>
+                <div><b>{lines.length ? safePreviewIndex + 1 : 0}</b><span>/ {lines.length}</span><small>← → 방향키로 이동</small></div>
+                <button onClick={() => movePreview(1)} disabled={!lines.length || safePreviewIndex === lines.length - 1} aria-label="다음 대사">→</button>
+              </div>
+            </div>
+          ) : (
+            <div className="code-window">
+              <div className="code-top"><span>{slugify(conversationId, "conversation")}.json</span><button onClick={copyJson}>{copied ? "복사됨 ✓" : "복사"}</button></div>
+              <pre><code>{json}</code></pre>
+            </div>
+          )}
+          <button className="download" disabled={!isValid} onClick={downloadJson}><span>↓</span><div><b>JSON 파일 다운로드</b><small>UTF-8 · 게임에 바로 사용 가능</small></div></button>
         </aside>
       </section>
-
-      <footer><span>대화 공방</span><p>이야기에 집중할 수 있도록, 형식은 도구가 책임집니다.</p></footer>
     </main>
   );
 }
